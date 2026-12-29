@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Media Downloader
 // @namespace    https://downloadmediax.local/
-// @version      1.2.0
+// @version      1.3.0
 // @description  Adds a download icon to the X post action bar: photos, GIFs and videos are saved to the browser download folder.
 // @author       X Media Downloader
 // @license      MIT
@@ -130,12 +130,7 @@
     );
   }
 
-  /**
-   * X renders posts with React. The DOM node <article> holds a reference to its
-   * fiber, and walking up via fiber.return leads to the normalized tweet object
-   * with extended_entities.media (photos, video_info, animated_gif, etc.).
-   */
-  function getTweetFromArticle(article) {
+  function getArticleFiber(article) {
     let keys;
     try {
       keys = Object.keys(article);
@@ -146,15 +141,382 @@
       return key.startsWith('__reactFiber$') || key.startsWith('__reactInternalInstance$');
     });
     if (!fiberKey) return null;
-
-    let fiber;
     try {
-      fiber = article[fiberKey];
+      return article[fiberKey] || null;
     } catch (_) {
       return null;
     }
+  }
 
-    for (let depth = 0; fiber && depth < 80; depth++) {
+  /* -------------------------------------------------------------------------
+   * New X interface: tweet data lives in the Relay store. Props only carry
+   * fragment references (objects with __id), while the full normalized Tweet
+   * record (media_entities2, quoted_tweet_results, core, legacy, ...) can be
+   * read from the Relay record source stored on the fragment hook. These
+   * helpers find that environment and unwrap {__ref} / {__refs} pointers.
+   * ---------------------------------------------------------------------- */
+
+  function findRelayEnvironmentInFiber(fiber) {
+    let hook;
+    try {
+      hook = fiber.memoizedState;
+    } catch (_) {
+      return null;
+    }
+    for (let guard = 0; hook && typeof hook === 'object' && guard < 100; guard++) {
+      let state = null;
+      try {
+        state = hook.memoizedState;
+      } catch (_) {
+        state = null;
+      }
+      if (
+        state &&
+        typeof state === 'object' &&
+        state.environment &&
+        typeof state.environment === 'object' &&
+        state.environment._store
+      ) {
+        return state.environment;
+      }
+      let next = null;
+      try {
+        next = hook.next;
+      } catch (_) {
+        next = null;
+      }
+      if (!next || next === hook) break;
+      hook = next;
+    }
+    return null;
+  }
+
+  function findRelayEnvironment(chain, articleFiber) {
+    for (let i = 0; i < chain.length; i++) {
+      const env = findRelayEnvironmentInFiber(chain[i]);
+      if (env) return env;
+    }
+    if (!articleFiber) return null;
+
+    // Fallback: scan the article's fiber subtree (hooks of child components).
+    const queue = [];
+    if (articleFiber.child) queue.push(articleFiber.child);
+    const seen = new Set();
+    for (let count = 0; queue.length && count < 500; count++) {
+      const node = queue.shift();
+      if (!node || typeof node !== 'object' || seen.has(node)) continue;
+      seen.add(node);
+      const env = findRelayEnvironmentInFiber(node);
+      if (env) return env;
+      let child = null;
+      try {
+        child = node.child;
+      } catch (_) {
+        child = null;
+      }
+      while (child) {
+        queue.push(child);
+        try {
+          child = child.sibling;
+        } catch (_) {
+          child = null;
+        }
+      }
+    }
+    return null;
+  }
+
+  function getRelayRecords(env) {
+    try {
+      const store = env && env._store;
+      if (!store) return null;
+      const source = typeof store.getSource === 'function' ? store.getSource() : store._recordSource;
+      if (!source) return null;
+      if (source._records && typeof source._records.get === 'function') return source._records;
+      if (typeof source.get === 'function') return source;
+      if (source._records) return source._records;
+    } catch (_) {
+      /* ignore */
+    }
+    return null;
+  }
+
+  function relayGetRecord(records, id) {
+    if (!records || !id || typeof id !== 'string') return null;
+    try {
+      if (typeof records.get === 'function') {
+        const rec = records.get(id);
+        if (rec) return rec;
+      }
+      if (records[id]) return records[id];
+    } catch (_) {
+      /* ignore */
+    }
+    return null;
+  }
+
+  function relayGetRecordAny(records, id) {
+    let rec = relayGetRecord(records, id);
+    if (rec) return rec;
+    if (!records || !id || typeof id !== 'string') return null;
+    try {
+      const decoded = win.atob(id);
+      if (decoded && decoded !== id) {
+        rec = relayGetRecord(records, decoded);
+        if (rec) return rec;
+        rec = relayGetRecord(records, win.btoa(decoded));
+        if (rec) return rec;
+      }
+    } catch (_) {
+      /* ignore */
+    }
+    return null;
+  }
+
+  function unwrapRelayRef(records, value, maxSteps) {
+    let current = value;
+    const limit = typeof maxSteps === 'number' ? maxSteps : 8;
+    for (
+      let i = 0;
+      i < limit && current && typeof current === 'object' && typeof current.__ref === 'string';
+      i++
+    ) {
+      current = relayGetRecord(records, current.__ref);
+    }
+    return current;
+  }
+
+  function resolveRelayArray(records, value) {
+    let current = value;
+    for (let i = 0; i < 6; i++) {
+      if (!current) return [];
+      if (Array.isArray(current)) break;
+      if (typeof current !== 'object') return [];
+      if (Array.isArray(current.__refs)) {
+        return current.__refs.map(function (item) {
+          if (typeof item === 'string') return relayGetRecord(records, item);
+          if (item && typeof item.__ref === 'string') return relayGetRecord(records, item.__ref);
+          return item;
+        });
+      }
+      if (typeof current.__ref === 'string') {
+        current = relayGetRecord(records, current.__ref);
+        continue;
+      }
+      if (Array.isArray(current.items)) {
+        current = current.items;
+        continue;
+      }
+      return [];
+    }
+    if (!Array.isArray(current)) return [];
+    return current.map(function (item) {
+      if (typeof item === 'string') return relayGetRecord(records, item);
+      if (item && typeof item.__ref === 'string') return relayGetRecord(records, item.__ref);
+      return item;
+    });
+  }
+
+  function getRelayAuthor(records, tweetRecord) {
+    function fromUser(userValue) {
+      const user = unwrapRelayRef(records, userValue);
+      if (!user || typeof user !== 'object') return '';
+      const core = unwrapRelayRef(records, user.core);
+      if (core && core.screen_name) return String(core.screen_name);
+      const legacy = unwrapRelayRef(records, user.legacy);
+      if (legacy && legacy.screen_name) return String(legacy.screen_name);
+      if (user.screen_name) return String(user.screen_name);
+      return '';
+    }
+    try {
+      const core = unwrapRelayRef(records, tweetRecord.core);
+      if (core) {
+        const userResults = unwrapRelayRef(records, core.user_results);
+        if (userResults) {
+          const result = unwrapRelayRef(records, userResults.result);
+          const name = fromUser(result);
+          if (name) return name;
+          if (userResults.legacy && userResults.legacy.screen_name) {
+            return String(userResults.legacy.screen_name);
+          }
+        }
+        if (core.user) {
+          const name = fromUser(core.user);
+          if (name) return name;
+        }
+      }
+      const legacy = unwrapRelayRef(records, tweetRecord.legacy);
+      if (legacy) {
+        if (legacy.user) {
+          const name = fromUser(legacy.user);
+          if (name) return name;
+        }
+        if (legacy.screen_name) return String(legacy.screen_name);
+      }
+      if (tweetRecord.user) {
+        const name = fromUser(tweetRecord.user);
+        if (name) return name;
+      }
+    } catch (_) {
+      /* ignore */
+    }
+    return '';
+  }
+
+  function getRelayMediaList(records, tweetRecord) {
+    const out = [];
+    const seen = new Set();
+
+    function addList(listValue) {
+      if (!listValue) return;
+      const list = resolveRelayArray(records, listValue);
+      for (let i = 0; i < list.length; i++) {
+        const mediaRecord = unwrapRelayRef(records, list[i]);
+        if (!mediaRecord || typeof mediaRecord !== 'object') continue;
+
+        const dedupeKey = mediaRecord.id_str || mediaRecord.media_url_https || '';
+        if (dedupeKey) {
+          if (seen.has(dedupeKey)) continue;
+          seen.add(dedupeKey);
+        }
+
+        const media = {
+          type: mediaRecord.type || (mediaRecord.video_info ? 'video' : 'photo'),
+          media_url_https: mediaRecord.media_url_https || mediaRecord.media_url,
+          media_url: mediaRecord.media_url || mediaRecord.media_url_https,
+          id_str: mediaRecord.id_str || ''
+        };
+
+        if (mediaRecord.video_info) {
+          const videoInfo = unwrapRelayRef(records, mediaRecord.video_info);
+          if (videoInfo && videoInfo.variants) {
+            const variants = resolveRelayArray(records, videoInfo.variants);
+            media.video_info = {
+              variants: variants
+                .map(function (variantValue) {
+                  const variant = unwrapRelayRef(records, variantValue);
+                  if (!variant || typeof variant !== 'object') return null;
+                  return {
+                    bitrate: variant.bitrate,
+                    content_type: variant.content_type,
+                    url: variant.url
+                  };
+                })
+                .filter(Boolean)
+            };
+          }
+        }
+
+        if (media.media_url_https || (media.video_info && media.video_info.variants.length)) {
+          out.push(media);
+        }
+      }
+    }
+
+    addList(tweetRecord.media_entities2);
+    addList(tweetRecord.media_entities);
+
+    const legacy = unwrapRelayRef(records, tweetRecord.legacy);
+    if (legacy && typeof legacy === 'object') {
+      const extended = unwrapRelayRef(records, legacy.extended_entities);
+      if (extended && extended.media) addList(extended.media);
+      if (!out.length) {
+        const entities = unwrapRelayRef(records, legacy.entities);
+        if (entities && entities.media) addList(entities.media);
+      }
+    }
+
+    return out;
+  }
+
+  function getRelayQuotedTweetRecord(records, tweetRecord) {
+    if (!tweetRecord || !tweetRecord.quoted_tweet_results) return null;
+    let node = unwrapRelayRef(records, tweetRecord.quoted_tweet_results);
+    for (let i = 0; node && typeof node === 'object' && i < 6; i++) {
+      if (node.__typename === 'TweetWithVisibilityResults' && node.tweet) {
+        node = unwrapRelayRef(records, node.tweet);
+        continue;
+      }
+      if (
+        node.__typename === 'Tweet' ||
+        node.media_entities2 ||
+        node.extended_entities ||
+        (node.legacy && !node.result)
+      ) {
+        return node;
+      }
+      if (node.result) {
+        node = unwrapRelayRef(records, node.result);
+        continue;
+      }
+      if (node.tweet) {
+        node = unwrapRelayRef(records, node.tweet);
+        continue;
+      }
+      break;
+    }
+    return null;
+  }
+
+  function buildRelayTweet(records, value, depth) {
+    if (!records || !value) return null;
+    const level = typeof depth === 'number' ? depth : 0;
+    if (level > 2) return null;
+
+    let record = typeof value === 'string' ? relayGetRecordAny(records, value) : value;
+    record = unwrapRelayRef(records, record);
+    for (let i = 0; record && typeof record === 'object' && i < 5; i++) {
+      if (record.__typename === 'TweetWithVisibilityResults' && record.tweet) {
+        record = unwrapRelayRef(records, record.tweet);
+        continue;
+      }
+      if (record.__typename === 'TweetResults' && record.result) {
+        record = unwrapRelayRef(records, record.result);
+        continue;
+      }
+      break;
+    }
+    if (!record || typeof record !== 'object') return null;
+
+    const legacy = unwrapRelayRef(records, record.legacy);
+    const id =
+      String(record.rest_id || record.id_str || (legacy && legacy.id_str) || '')
+        .replace(/[^0-9A-Za-z]/g, '')
+        .slice(0, 30) || '';
+    if (!id) return null;
+
+    const tweet = {
+      id_str: id,
+      user: { screen_name: getRelayAuthor(records, record) },
+      extended_entities: { media: getRelayMediaList(records, record) }
+    };
+    if (legacy && typeof legacy === 'object') {
+      tweet.legacy = { id_str: String(legacy.id_str || id), user: tweet.user };
+    }
+
+    const quotedRecord = getRelayQuotedTweetRecord(records, record);
+    if (quotedRecord && level < 2) {
+      const quoted = buildRelayTweet(records, quotedRecord, level + 1);
+      if (quoted) tweet.quoted_status_result = { result: quoted };
+    }
+    return tweet;
+  }
+
+  /**
+   * X renders posts with React. The DOM node <article> holds a reference to its
+   * fiber. Older X builds expose the normalized tweet object directly in fiber
+   * props (extended_entities.media). The newer build (Relay store) only keeps
+   * fragment references in props, so the full Tweet record is read from the
+   * Relay store instead.
+   */
+  function getTweetFromArticle(article) {
+    const articleFiber = getArticleFiber(article);
+    if (!articleFiber) return null;
+
+    const chain = [];
+    let fiber = articleFiber;
+    for (let depth = 0; fiber && depth < 120; depth++) {
+      chain.push(fiber);
       let props = null;
       try {
         props = fiber.memoizedProps;
@@ -174,6 +536,53 @@
       } catch (_) {
         break;
       }
+    }
+
+    // New X interface: props.tweet is a Relay fragment reference (has __id).
+    const candidates = [];
+    function addCandidate(value) {
+      if (
+        value &&
+        typeof value === 'object' &&
+        typeof value.__id === 'string' &&
+        candidates.indexOf(value.__id) === -1 &&
+        candidates.length < 10
+      ) {
+        candidates.push(value.__id);
+      }
+    }
+    for (let i = 0; i < chain.length && candidates.length < 10; i++) {
+      let props = null;
+      try {
+        props = chain[i].memoizedProps;
+      } catch (_) {
+        props = null;
+      }
+      if (!props) continue;
+      addCandidate(props.tweet);
+      if (props.tweetResults) {
+        addCandidate(props.tweetResults);
+        addCandidate(props.tweetResults.result);
+        if (props.tweetResults.result) addCandidate(props.tweetResults.result.tweet);
+      }
+      if (props.tweetResult) {
+        addCandidate(props.tweetResult);
+        addCandidate(props.tweetResult.result);
+        if (props.tweetResult.result) addCandidate(props.tweetResult.result.tweet);
+      }
+    }
+    if (!candidates.length) return null;
+
+    const env = findRelayEnvironment(chain, articleFiber);
+    if (!env) return null;
+    const records = getRelayRecords(env);
+    if (!records) return null;
+
+    for (let i = 0; i < candidates.length; i++) {
+      const record = relayGetRecordAny(records, candidates[i]);
+      if (!record) continue;
+      const tweet = buildRelayTweet(records, record, 0);
+      if (tweet) return tweet;
     }
     return null;
   }
@@ -430,6 +839,41 @@
       const group = btn.closest('[role="group"]');
       if (group && article.contains(group)) return group;
     }
+    // New X interface: engagement buttons are marked with data-engagement-action.
+    // Some timelines render the action bar without role="group", so find the
+    // lowest common ancestor of the engagement buttons instead.
+    const actionNames = ['reply', 'retweet', 'like', 'bookmark', 'share'];
+    const nodes = [];
+    for (let i = 0; i < actionNames.length; i++) {
+      let el = null;
+      try {
+        el = article.querySelector('[data-engagement-action="' + actionNames[i] + '"]');
+      } catch (_) {
+        el = null;
+      }
+      if (el) {
+        const group = el.closest('[role="group"]');
+        if (group && article.contains(group)) return group;
+        nodes.push(el);
+      }
+    }
+    if (!nodes.length) return null;
+    if (nodes.length === 1) {
+      const parent = nodes[0].parentElement;
+      return parent && parent !== article && article.contains(parent) ? parent : null;
+    }
+    let candidate = nodes[0];
+    while (candidate && candidate !== article) {
+      let containsAll = true;
+      for (let i = 1; i < nodes.length; i++) {
+        if (!candidate.contains(nodes[i])) {
+          containsAll = false;
+          break;
+        }
+      }
+      if (containsAll) return candidate;
+      candidate = candidate.parentElement;
+    }
     return null;
   }
 
@@ -439,7 +883,28 @@
     return cur && cur.parentElement === group ? cur : null;
   }
 
+  function findBookmarkElement(group) {
+    try {
+      const oldButton = group.querySelector('[data-testid="bookmark"]');
+      if (oldButton) return oldButton;
+      return group.querySelector('[data-engagement-action="bookmark"]');
+    } catch (_) {
+      return null;
+    }
+  }
+
   function findShareButton(group) {
+    let byAction = null;
+    try {
+      byAction = group.querySelector('[data-engagement-action="share"]');
+    } catch (_) {
+      byAction = null;
+    }
+    if (byAction) {
+      if (byAction.tagName === 'BUTTON') return byAction;
+      const inner = byAction.querySelector('button');
+      if (inner) return inner;
+    }
     const buttons = group.querySelectorAll('button');
     for (let i = 0; i < buttons.length; i++) {
       const label = buttons[i].getAttribute('aria-label') || '';
@@ -450,7 +915,10 @@
 
   function isInsideModal(article) {
     try {
-      return !!(article && article.closest('[role="dialog"][aria-modal="true"]'));
+      if (!article) return false;
+      // Newer X builds render the full-screen viewer inside role="dialog"
+      // without aria-modal, so fall back to a plain dialog ancestor.
+      return !!article.closest('[role="dialog"][aria-modal="true"], [role="dialog"]');
     } catch (_) {
       return false;
     }
@@ -544,17 +1012,28 @@
    * our SVG and click handler.
    */
   function createButton(group, label) {
-    const bookmark = group.querySelector('[data-testid="bookmark"]');
-    const share = bookmark ? null : findShareButton(group);
-    const template = bookmark || share;
+    const bookmark = findBookmarkElement(group);
+    const bookmarkButton =
+      bookmark && bookmark.tagName === 'BUTTON'
+        ? bookmark
+        : bookmark
+          ? bookmark.querySelector('button')
+          : null;
+    const share = bookmarkButton ? null : findShareButton(group);
+    const template = bookmarkButton || share;
     if (!template) return null;
 
     const templateWrap = closestDirectChild(group, template);
     if (!templateWrap) return null;
 
+    const isNewLayout = !!(bookmark && !bookmark.hasAttribute('data-testid'));
     let wrap;
-    if (template.parentElement && template.parentElement.parentElement === group) {
+    if (template.parentElement && template.parentElement.parentElement === group && !isNewLayout) {
       wrap = template.parentElement.cloneNode(false);
+    } else if (isNewLayout) {
+      // New X interface: buttons sit in flex rows, so the wrapper is layout-neutral.
+      wrap = doc.createElement('div');
+      wrap.className = 'contents';
     } else {
       wrap = doc.createElement('div');
       if (templateWrap.classList) wrap.className = templateWrap.className;
@@ -571,6 +1050,9 @@
       'aria-describedby',
       'aria-labelledby',
       'data-testid',
+      'data-slot',
+      'data-engagement-action',
+      'data-base-ui-tooltip-trigger',
       'title',
       'id',
       'name',
@@ -605,6 +1087,21 @@
         svg = doc.createElementNS(SVG_NS, 'svg');
         svg.setAttribute('viewBox', '0 0 24 24');
         holder.appendChild(svg);
+      }
+
+      if (isNewLayout) {
+        // The bookmark template can include an engagement counter; keep the
+        // download button icon-only and give the pill the native 40px width.
+        const nodes = Array.prototype.slice.call(inner.childNodes);
+        for (let i = 0; i < nodes.length; i++) {
+          if (nodes[i] !== svg) inner.removeChild(nodes[i]);
+        }
+        if (inner.classList && inner.classList.contains('x-engagement-pill')) {
+          Array.prototype.slice.call(inner.classList).forEach(function (cls) {
+            if (/^p[xse]-/.test(cls)) inner.classList.remove(cls);
+          });
+          inner.classList.add('w-10', 'justify-center', 'px-0');
+        }
       }
     } else {
       svg = doc.createElementNS(SVG_NS, 'svg');
@@ -641,14 +1138,37 @@
     built.btn.setAttribute('aria-label', initial.label);
     built.btn.setAttribute('title', initial.label);
 
-    const bookmark = group.querySelector('[data-testid="bookmark"]');
-    let anchor = bookmark ? closestDirectChild(group, bookmark) : null;
+    const bookmark = findBookmarkElement(group);
+    let anchor = null;
+    if (bookmark) {
+      if (bookmark.hasAttribute('data-testid')) {
+        anchor = closestDirectChild(group, bookmark);
+      } else {
+        // New X interface: the bookmark sits inside a flex row shared with the
+        // Grok and Share buttons, so insert right before the bookmark's item.
+        let top = bookmark;
+        while (top.parentElement && top.parentElement !== group) top = top.parentElement;
+        if (top.parentElement === group && top !== bookmark && top.querySelectorAll('button').length > 1) {
+          anchor = closestDirectChild(top, bookmark);
+        } else if (top.parentElement === group) {
+          anchor = top;
+        }
+      }
+    }
     if (!anchor) {
       const share = findShareButton(group);
-      if (share) anchor = closestDirectChild(group, share);
+      if (share) {
+        let top = share;
+        while (top.parentElement && top.parentElement !== group) top = top.parentElement;
+        if (top.parentElement === group && top !== share && top.querySelectorAll('button').length > 1) {
+          anchor = closestDirectChild(top, share);
+        } else if (top.parentElement === group) {
+          anchor = top;
+        }
+      }
     }
-    if (anchor && anchor !== built.wrap) {
-      group.insertBefore(built.wrap, anchor);
+    if (anchor && anchor !== built.wrap && anchor.parentElement) {
+      anchor.parentElement.insertBefore(built.wrap, anchor);
     } else {
       group.appendChild(built.wrap);
     }
